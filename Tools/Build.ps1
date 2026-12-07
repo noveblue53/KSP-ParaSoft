@@ -81,6 +81,10 @@ foreach ($name in $refNames) {
     if (-not (Test-Path $path)) { throw "Missing reference assembly: $path" }
     $references += $path
 }
+foreach ($opt in @('netstandard.dll', 'UnityEngine.MathematicsModule.dll', 'UnityEngine.ManagedKernelModule.dll')) {
+    $optPath = Join-Path $managed $opt
+    if (Test-Path $optPath) { $references += $optPath }
+}
 
 # --- compile ---------------------------------------------------------------------
 
