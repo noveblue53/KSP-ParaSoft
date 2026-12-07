@@ -211,40 +211,178 @@ namespace ParaSoft.Core
         public void Evaluate(Vec3[] particles, Vec3 riserEnd, Vec3 riserJunction, Vec3[] positions, Vec3[] normalsOut, float[] tangentsOut)
         {
             if (restJunctionLength <= 0f) riserJunction = riserEnd;
+            var gores = lattice.Gores;
+            var rings = lattice.Rings;
+            var lineSegments = lattice.LineSegments;
+            var domeCount = lattice.DomeCount;
+            var confluenceIndex = lattice.ConfluenceIndex;
+            var hemBase = rings * gores;
+            var innerLineSegs = lineSegments - 1;
+
             // A canopy axis for the degenerate cases - fully collapsed rings - taken from the
             // vent towards... the confluence, reversed.
-            var ventCentre = Vec3.Zero;
-            for (var g = 0; g < lattice.Gores; g++) ventCentre += particles[lattice.Dome(0, g)];
-            ventCentre = ventCentre / lattice.Gores;
-            var axis = (ventCentre - particles[lattice.ConfluenceIndex]).NormalizedOr(lattice.Shape.Axis);
-
-            var wantNormals = normalsOut != null && normal != null;
-            var wantTangents = tangentsOut != null && tangent != null;
-            for (var i = 0; i < region.Length; i++)
+            float vcx = 0f, vcy = 0f, vcz = 0f;
+            for (var g = 0; g < gores; g++)
             {
-                Vec3 point, t1, t2, nrm;
-                if (region[i] == DomeRegion)
-                    DomeFrame(particles, cellA[i], gore[i], fa[i], fg[i], axis, out point, out t1, out t2, out nrm);
-                else if (region[i] == LineRegion)
-                    LineFrame(particles, cellA[i], gore[i], fa[i], fg[i], axis, out point, out t1, out t2, out nrm);
-                else
-                    RiserFrame(particles, riserEnd, riserJunction, cellA[i], fa[i], axis, out point, out t1, out t2, out nrm);
+                var vp = particles[g];
+                vcx += vp.X; vcy += vp.Y; vcz += vp.Z;
+            }
+            var invGores = 1f / gores;
+            var conf = particles[confluenceIndex];
+            var axis = new Vec3(vcx * invGores - conf.X, vcy * invGores - conf.Y, vcz * invGores - conf.Z).NormalizedOr(lattice.Shape.Axis);
 
-                var o = offset[i];
-                positions[i] = point + t1 * o.X + t2 * o.Y + nrm * o.Z;
+            var regArr = region;
+            var cellAArr = cellA;
+            var goreArr = gore;
+            var faArr = fa;
+            var fgArr = fg;
+            var offArr = offset;
+            var nrmArr = normal;
+            var tanArr = tangent;
+            var tanWArr = tangentW;
+
+            var wantNormals = normalsOut != null && nrmArr != null;
+            var wantTangents = tangentsOut != null && tanArr != null;
+
+            // Riser across vector is constant for the whole evaluation.
+            var riserAcross = particles[hemBase] - particles[hemBase + (gores >> 1)];
+
+            for (var i = 0; i < regArr.Length; i++)
+            {
+                float px, py, pz;
+                float hx, hy, hz;
+                float mx, my, mz;
+
+                var reg = regArr[i];
+                if (reg == DomeRegion)
+                {
+                    var k0 = cellAArr[i];
+                    var g0 = goreArr[i];
+                    var g1 = g0 + 1;
+                    if (g1 == gores) g1 = 0;
+                    var fk = faArr[i];
+                    var fgv = fgArr[i];
+
+                    var row0 = k0 * gores;
+                    var row1 = row0 + gores;
+                    var a = particles[row0 + g0];
+                    var b = particles[row0 + g1];
+                    var c = particles[row1 + g0];
+                    var d = particles[row1 + g1];
+
+                    var abx = b.X - a.X; var aby = b.Y - a.Y; var abz = b.Z - a.Z;
+                    var cdx = d.X - c.X; var cdy = d.Y - c.Y; var cdz = d.Z - c.Z;
+
+                    var tx = a.X + abx * fgv; var ty = a.Y + aby * fgv; var tz = a.Z + abz * fgv;
+                    var bx = c.X + cdx * fgv; var by = c.Y + cdy * fgv; var bz = c.Z + cdz * fgv;
+
+                    mx = bx - tx; my = by - ty; mz = bz - tz;
+                    px = tx + mx * fk; py = ty + my * fk; pz = tz + mz * fk;
+                    hx = abx + (cdx - abx) * fk; hy = aby + (cdy - aby) * fk; hz = abz + (cdz - abz) * fk;
+                }
+                else if (reg == LineRegion)
+                {
+                    var j0 = cellAArr[i];
+                    var g0 = goreArr[i];
+                    var g1 = g0 + 1;
+                    if (g1 == gores) g1 = 0;
+                    var fj = faArr[i];
+                    var fgv = fgArr[i];
+
+                    var idxA0 = j0 <= 0 ? hemBase + g0 : (j0 >= lineSegments ? confluenceIndex : domeCount + g0 * innerLineSegs + (j0 - 1));
+                    var j1 = j0 + 1;
+                    var idxA1 = j1 >= lineSegments ? confluenceIndex : domeCount + g0 * innerLineSegs + j0;
+                    var idxB0 = j0 <= 0 ? hemBase + g1 : (j0 >= lineSegments ? confluenceIndex : domeCount + g1 * innerLineSegs + (j0 - 1));
+                    var idxB1 = j1 >= lineSegments ? confluenceIndex : domeCount + g1 * innerLineSegs + j0;
+
+                    var a0 = particles[idxA0];
+                    var a1 = particles[idxA1];
+                    var b0 = particles[idxB0];
+                    var b1 = particles[idxB1];
+
+                    var daX = a1.X - a0.X; var daY = a1.Y - a0.Y; var daZ = a1.Z - a0.Z;
+                    var dbX = b1.X - b0.X; var dbY = b1.Y - b0.Y; var dbZ = b1.Z - b0.Z;
+
+                    var pax = a0.X + daX * fj; var pay = a0.Y + daY * fj; var paz = a0.Z + daZ * fj;
+                    var pbx = b0.X + dbX * fj; var pby = b0.Y + dbY * fj; var pbz = b0.Z + dbZ * fj;
+
+                    px = pax + (pbx - pax) * fgv; py = pay + (pby - pay) * fgv; pz = paz + (pbz - paz) * fgv;
+                    mx = daX + (dbX - daX) * fgv; my = daY + (dbY - daY) * fgv; mz = daZ + (dbZ - daZ) * fgv;
+
+                    var h0 = particles[hemBase + g0];
+                    var h1 = particles[hemBase + g1];
+                    hx = h1.X - h0.X; hy = h1.Y - h0.Y; hz = h1.Z - h0.Z;
+                }
+                else
+                {
+                    var seg = cellAArr[i];
+                    var f = faArr[i];
+                    var from = seg == 0 ? riserEnd : riserJunction;
+                    var to = seg == 0 ? riserJunction : conf;
+                    mx = to.X - from.X; my = to.Y - from.Y; mz = to.Z - from.Z;
+                    px = from.X + mx * f; py = from.Y + my * f; pz = from.Z + mz * f;
+                    hx = riserAcross.X; hy = riserAcross.Y; hz = riserAcross.Z;
+                }
+
+                // Orthonormal frame: m = normalize(meridian), t1 = normalize(hoop - m * dot(hoop, m)),
+                // n = cross(t1, m) (already unit length), t2 = m.
+                var mLenSq = mx * mx + my * my + mz * mz;
+                float t2x, t2y, t2z;
+                if (mLenSq > 1e-12f)
+                {
+                    var invM = 1f / (float)Math.Sqrt(mLenSq);
+                    t2x = mx * invM; t2y = my * invM; t2z = mz * invM;
+                }
+                else
+                {
+                    t2x = -axis.X; t2y = -axis.Y; t2z = -axis.Z;
+                }
+
+                var dotHM = hx * t2x + hy * t2y + hz * t2z;
+                var rx = hx - t2x * dotHM;
+                var ry = hy - t2y * dotHM;
+                var rz = hz - t2z * dotHM;
+                var rLenSq = rx * rx + ry * ry + rz * rz;
+                float t1x, t1y, t1z, nx, ny, nz;
+                if (rLenSq > 1e-12f)
+                {
+                    var invR = 1f / (float)Math.Sqrt(rLenSq);
+                    t1x = rx * invR; t1y = ry * invR; t1z = rz * invR;
+                    nx = t1y * t2z - t1z * t2y;
+                    ny = t1z * t2x - t1x * t2z;
+                    nz = t1x * t2y - t1y * t2x;
+                }
+                else
+                {
+                    Vec3 t1v, t2v, nv;
+                    MakeFrame(new Vec3(hx, hy, hz), new Vec3(mx, my, mz), axis, new Vec3(px, py, pz), out t1v, out t2v, out nv);
+                    t1x = t1v.X; t1y = t1v.Y; t1z = t1v.Z;
+                    t2x = t2v.X; t2y = t2v.Y; t2z = t2v.Z;
+                    nx = nv.X; ny = nv.Y; nz = nv.Z;
+                }
+
+                var o = offArr[i];
+                positions[i] = new Vec3(
+                    px + t1x * o.X + t2x * o.Y + nx * o.Z,
+                    py + t1y * o.X + t2y * o.Y + ny * o.Z,
+                    pz + t1z * o.X + t2z * o.Y + nz * o.Z);
+
                 if (wantNormals)
                 {
-                    var nl = normal[i];
-                    normalsOut[i] = t1 * nl.X + t2 * nl.Y + nrm * nl.Z;
+                    var nl = nrmArr[i];
+                    normalsOut[i] = new Vec3(
+                        t1x * nl.X + t2x * nl.Y + nx * nl.Z,
+                        t1y * nl.X + t2y * nl.Y + ny * nl.Z,
+                        t1z * nl.X + t2z * nl.Y + nz * nl.Z);
                 }
                 if (wantTangents)
                 {
-                    var tl = tangent[i];
-                    var tw = t1 * tl.X + t2 * tl.Y + nrm * tl.Z;
-                    tangentsOut[i * 4] = tw.X;
-                    tangentsOut[i * 4 + 1] = tw.Y;
-                    tangentsOut[i * 4 + 2] = tw.Z;
-                    tangentsOut[i * 4 + 3] = tangentW[i];
+                    var tl = tanArr[i];
+                    var i4 = i << 2;
+                    tangentsOut[i4] = t1x * tl.X + t2x * tl.Y + nx * tl.Z;
+                    tangentsOut[i4 + 1] = t1y * tl.X + t2y * tl.Y + ny * tl.Z;
+                    tangentsOut[i4 + 2] = t1z * tl.X + t2z * tl.Y + nz * tl.Z;
+                    tangentsOut[i4 + 3] = tanWArr[i];
                 }
             }
         }

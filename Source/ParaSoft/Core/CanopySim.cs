@@ -162,6 +162,9 @@ namespace ParaSoft.Core
         public Vec3[] Positions { get { return x; } }
         public int ParticleCount { get { return n; } }
 
+        private readonly float[] conInvEa;
+        private readonly int[] lineConstraints;
+
         public CanopySim(CanopyLattice lattice, SimParameters parameters, int seed)
         {
             Lattice = lattice;
@@ -179,6 +182,25 @@ namespace ParaSoft.Core
             jitter = new Vec3[n];
             conRest = (float[])lattice.ConRest.Clone();
             gust = new Vec3[lattice.Triangles.Length / 3];
+
+            var conCount = lattice.ConA.Length;
+            conInvEa = new float[conCount];
+            var lineCount = 0;
+            for (var c = 0; c < conCount; c++)
+            {
+                switch (lattice.ConKind[c])
+                {
+                    case ConstraintKind.Seam: conInvEa[c] = 1f / 4e4f; break;
+                    case ConstraintKind.Hoop: conInvEa[c] = 1f / 2e4f; break;
+                    case ConstraintKind.Shear: conInvEa[c] = 1f / 4e3f; break;
+                    case ConstraintKind.Bend: conInvEa[c] = 1f / 1.5f; break;
+                    default: conInvEa[c] = 1f / 6e4f; lineCount++; break;
+                }
+            }
+            lineConstraints = new int[lineCount];
+            var li = 0;
+            for (var c = 0; c < conCount; c++)
+                if (lattice.ConKind[c] == ConstraintKind.Line) lineConstraints[li++] = c;
 
             var shape = lattice.Shape;
             var p = Parameters;
@@ -537,41 +559,76 @@ namespace ParaSoft.Core
             var plate = 1f - MathX.Clamp01(fill / Math.Max(0.05f, 1f - p.Porosity));
 
             var tris = Lattice.Triangles;
+            var xArr = x;
+            var vArr = v;
+            var fArr = force;
+            var dArr = damping;
+            var relArr = released;
+            var gustArr = gust;
+            var ftaX = frameToAir.X; var ftaY = frameToAir.Y; var ftaZ = frameToAir.Z;
+            var baseP = p.BasePressure;
+            var windPlusBase = p.WindwardPressure + baseP;
+            var intP = p.InternalPressure;
+            var flatPlate = p.FlatPlate;
+            var skinFric = p.SkinFriction;
+            var halfRhoMach = 0.5f * rho * machScale;
+            var halfRhoSkin = 0.5f * rho * skinFric;
+            var fillQInf = fill * qInf;
+            var third = 1f / 3f;
+
             for (var t = 0; t < tris.Length; t += 3)
             {
                 int a = tris[t], b = tris[t + 1], c = tris[t + 2];
-                if (!released[a] || !released[b] || !released[c]) continue;
-                var pa = x[a];
-                var nraw = Vec3.Cross(x[b] - pa, x[c] - pa);
-                var a2 = nraw.Length;
-                if (a2 < 1e-8f) continue;
-                var nrm = nraw / a2;
+                if (!relArr[a] || !relArr[b] || !relArr[c]) continue;
+                var pa = xArr[a];
+                var pb = xArr[b];
+                var pc = xArr[c];
+                var e1x = pb.X - pa.X; var e1y = pb.Y - pa.Y; var e1z = pb.Z - pa.Z;
+                var e2x = pc.X - pa.X; var e2y = pc.Y - pa.Y; var e2z = pc.Z - pa.Z;
+                var nrx = e1y * e2z - e1z * e2y;
+                var nry = e1z * e2x - e1x * e2z;
+                var nrz = e1x * e2y - e1y * e2x;
+                var a2Sq = nrx * nrx + nry * nry + nrz * nrz;
+                if (a2Sq < 1e-16f) continue;
+                var a2 = (float)Math.Sqrt(a2Sq);
+                var invA2 = 1f / a2;
+                var nx = nrx * invA2; var ny = nry * invA2; var nz = nrz * invA2;
                 var area = 0.5f * a2;
 
-                var u = (v[a] + v[b] + v[c]) / 3f + frameToAir - gust[t / 3];
-                var us = u.Length;
-                if (us < 1e-4f && fill <= 0f) continue;
-                var w = us > 1e-4f ? -u / us : Vec3.Zero;
-                var s = Vec3.Dot(nrm, w);
-                var qt = 0.5f * rho * us * us * machScale;
+                var va = vArr[a]; var vb = vArr[b]; var vc = vArr[c];
+                var g = gustArr[t / 3];
+                var ux = (va.X + vb.X + vc.X) * third + ftaX - g.X;
+                var uy = (va.Y + vb.Y + vc.Y) * third + ftaY - g.Y;
+                var uz = (va.Z + vb.Z + vc.Z) * third + ftaZ - g.Z;
+                var usSq = ux * ux + uy * uy + uz * uz;
+                if (usSq < 1e-8f && fill <= 0f) continue;
+                var us = (float)Math.Sqrt(usSq);
+                var s = 0f;
+                var dotUN = ux * nx + uy * ny + uz * nz;
+                if (us > 1e-4f) s = -dotUN / us;
+                var qt = halfRhoMach * usSq;
 
-                var cout = s >= 0f ? -p.BasePressure : -p.BasePressure + (p.WindwardPressure + p.BasePressure) * s * s;
-                var flat = p.FlatPlate * s * Math.Abs(s);
-                var dp = fill * qInf * (p.InternalPressure - cout) + plate * qt * flat;
-                var f = nrm * (area * dp);
+                var cout = s >= 0f ? -baseP : -baseP + windPlusBase * s * s;
+                var absS = s < 0f ? -s : s;
+                var flat = flatPlate * s * absS;
+                var dp = fillQInf * (intP - cout) + plate * qt * flat;
+                var areaDp = area * dp;
+                var fx = nx * areaDp; var fy = ny * areaDp; var fz = nz * areaDp;
                 if (us > 1e-4f)
                 {
-                    var ut = u - nrm * Vec3.Dot(u, nrm);
-                    f -= ut * (0.5f * rho * us * area * p.SkinFriction);
+                    var skin = halfRhoSkin * us * area;
+                    fx -= (ux - nx * dotUN) * skin;
+                    fy -= (uy - ny * dotUN) * skin;
+                    fz -= (uz - nz * dotUN) * skin;
                 }
-                f = f / 3f;
-                force[a] += f;
-                force[b] += f;
-                force[c] += f;
-                var damp = rho * us * area * (p.FlatPlate * Math.Abs(s) + p.SkinFriction + 0.2f) / 3f;
-                damping[a] += damp;
-                damping[b] += damp;
-                damping[c] += damp;
+                fx *= third; fy *= third; fz *= third;
+                fArr[a] = new Vec3(fArr[a].X + fx, fArr[a].Y + fy, fArr[a].Z + fz);
+                fArr[b] = new Vec3(fArr[b].X + fx, fArr[b].Y + fy, fArr[b].Z + fz);
+                fArr[c] = new Vec3(fArr[c].X + fx, fArr[c].Y + fy, fArr[c].Z + fz);
+                var damp = rho * us * area * (flatPlate * absS + skinFric + 0.2f) * third;
+                dArr[a] += damp;
+                dArr[b] += damp;
+                dArr[c] += damp;
             }
 
             // Pressure on the cloth pulls along the canopy's own axis whichever way the air
@@ -613,24 +670,28 @@ namespace ParaSoft.Core
             }
 
             // Cord drag: a cylinder in crossflow.
-            for (var k = 0; k < Lattice.ConA.Length; k++)
+            var conA = Lattice.ConA;
+            var conB = Lattice.ConB;
+            var lines = lineConstraints;
+            var cordDragCoeff = rho * 1.2f * p.LineDiameter * 0.5f;
+            for (var li = 0; li < lines.Length; li++)
             {
-                if (Lattice.ConKind[k] != ConstraintKind.Line) continue;
-                int a = Lattice.ConA[k], b = Lattice.ConB[k];
-                if (!released[a] || !released[b]) continue;
-                var seg = x[b] - x[a];
+                var k = lines[li];
+                int a = conA[k], b = conB[k];
+                if (!relArr[a] || !relArr[b]) continue;
+                var seg = xArr[b] - xArr[a];
                 var len = seg.Length;
                 if (len < 1e-4f) continue;
                 var dir = seg / len;
-                var u = (v[a] + v[b]) * 0.5f + frameToAir;
+                var u = (vArr[a] + vArr[b]) * 0.5f + frameToAir;
                 var un = u - dir * Vec3.Dot(u, dir);
                 var uns = un.Length;
-                var f = un * (-0.5f * rho * uns * 1.2f * p.LineDiameter * len * 0.5f);
-                force[a] += f;
-                force[b] += f;
-                var damp = rho * uns * 1.2f * p.LineDiameter * len * 0.5f;
-                damping[a] += damp;
-                damping[b] += damp;
+                var damp = cordDragCoeff * uns * len;
+                var f = un * (-0.5f * damp);
+                fArr[a] += f;
+                fArr[b] += f;
+                dArr[a] += damp;
+                dArr[b] += damp;
             }
 
             // The pilot chute: small, always open.
@@ -775,55 +836,56 @@ namespace ParaSoft.Core
 
         private void SolveConstraints(float h)
         {
-            var stiffScale = Parameters.Stiffness * StiffnessScale();
-            var h2 = h * h;
+            var invStiffH2 = 1f / (Parameters.Stiffness * StiffnessScale() * h * h);
             var ca = Lattice.ConA;
             var cb = Lattice.ConB;
             var kind = Lattice.ConKind;
-            for (var c = 0; c < ca.Length; c++)
+            var restArr = conRest;
+            var invEaArr = conInvEa;
+            var predArr = pred;
+            var invMassArr = invMass;
+            var relArr = released;
+            var count = ca.Length;
+
+            for (var c = 0; c < count; c++)
             {
                 int a = ca[c], b = cb[c];
-                var wa = invMass[a];
-                var wb = invMass[b];
-                if (!released[a] || !released[b]) continue;
+                if (!relArr[a] || !relArr[b]) continue;
+                var wa = invMassArr[a];
+                var wb = invMassArr[b];
                 var wsum = wa + wb;
                 if (wsum <= 0f) continue;
-                var d = pred[b] - pred[a];
-                var len = d.Length;
-                if (len < 1e-7f) continue;
-                var rest = conRest[c];
-                var k = kind[c];
-                float err;
-                if (k == ConstraintKind.Bend)
+
+                var pa = predArr[a];
+                var pb = predArr[b];
+                var dx = pb.X - pa.X;
+                var dy = pb.Y - pa.Y;
+                var dz = pb.Z - pa.Z;
+                var lenSq = dx * dx + dy * dy + dz * dz;
+                if (lenSq < 1e-14f) continue;
+
+                var rest = restArr[c];
+                if (kind[c] == ConstraintKind.Bend)
                 {
                     // Fabric resists being folded flat on itself, not being straightened:
                     // a streamer is longer between these particles than the dome is.
                     rest *= 0.6f;
-                    err = len - rest;
-                    if (err >= 0f) continue;
+                    if (lenSq >= rest * rest) continue;
                 }
                 else
                 {
-                    err = len - rest;
-                    if (err <= 0f) continue; // fabric and cord go slack
+                    if (lenSq <= rest * rest) continue; // fabric and cord go slack
                 }
-                float ea;
-                switch (k)
-                {
-                    case ConstraintKind.Seam: ea = 4e4f; break;
-                    case ConstraintKind.Hoop: ea = 2e4f; break;
-                    case ConstraintKind.Shear: ea = 4e3f; break;
-                    // Fabric has almost no bending stiffness. This is only enough to
-                    // stop the lattice folding into a knot, not enough to hold up a
-                    // collapsed canopy's own weight.
-                    case ConstraintKind.Bend: ea = 1.5f; break;
-                    default: ea = 6e4f; break;
-                }
-                var compliance = Math.Max(rest, 1e-3f) / (ea * stiffScale) / h2;
-                var lambda = -err / (wsum + compliance);
-                var corr = d * (lambda / len);
-                pred[a] -= corr * wa;
-                pred[b] += corr * wb;
+
+                var len = (float)Math.Sqrt(lenSq);
+                var err = len - rest;
+                var clampedRest = rest > 1e-3f ? rest : 1e-3f;
+                var compliance = clampedRest * invEaArr[c] * invStiffH2;
+                var s = -err / ((wsum + compliance) * len);
+                var sa = s * wa;
+                var sb = s * wb;
+                predArr[a] = new Vec3(pa.X - dx * sa, pa.Y - dy * sa, pa.Z - dz * sa);
+                predArr[b] = new Vec3(pb.X + dx * sb, pb.Y + dy * sb, pb.Z + dz * sb);
             }
         }
 
